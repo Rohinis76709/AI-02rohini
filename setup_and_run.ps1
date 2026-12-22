@@ -46,7 +46,7 @@ if ($pythonWorks) {
 
 Write-Host "`n[1/5] Verifying & Installing Required Packages..."
 # Install packages
-& $PythonExe -m pip install -r requirements.txt
+& $PythonExe -m pip install -r requirements-pipeline.txt
 if ($LASTEXITCODE -ne 0) { throw "Pip package installation failed." }
 
 # Fix MKL-conflict DLL entries by force-installing nomkl

@@ -4,7 +4,6 @@ import pickle
 import json
 import datetime
 import streamlit as st
-from streamlit.components.v1 import html
 import pandas as pd
 import numpy as np
 # Try loading torch and transformers dynamic modules safely to support fallback mode without start errors
@@ -14,8 +13,11 @@ try:
     TRANSFORMERS_AVAILABLE = True
 except ImportError:
     TRANSFORMERS_AVAILABLE = False
+import re
 from lime.lime_text import LimeTextExplainer
-from sklearn.pipeline import make_pipeline
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+os.chdir(APP_DIR)  # resolve models/, results/ relative to this file regardless of launch dir
 
 # Page Configuration
 st.set_page_config(
@@ -141,6 +143,46 @@ def load_bert_model():
     model = DistilBertForSequenceClassification.from_pretrained(bert_dir)
     return tokenizer, model
 
+@st.cache_resource
+def load_text_preprocessor():
+    """Rebuild the exact clean_text() used in run_pipeline.py so inference matches training."""
+    import nltk
+    nltk_dir = os.path.join(APP_DIR, "nltk_data")
+    if nltk_dir not in nltk.data.path:
+        nltk.data.path.append(nltk_dir)
+    for pkg, probe in [("stopwords", "corpora/stopwords"), ("wordnet", "corpora/wordnet")]:
+        try:
+            nltk.data.find(probe)
+        except LookupError:
+            nltk.download(pkg, download_dir=nltk_dir, quiet=True)
+    from nltk.corpus import stopwords
+    from nltk.stem import WordNetLemmatizer
+    stop_words = set(stopwords.words("english"))
+    lemmatizer = WordNetLemmatizer()
+
+    def clean_text(text):
+        if not isinstance(text, str):
+            return ""
+        text = re.sub(r"[^a-zA-Z\s]", "", text.lower())
+        # After the regex only letters/whitespace remain, so whitespace split equals word_tokenize
+        return " ".join(lemmatizer.lemmatize(w) for w in text.split() if w not in stop_words)
+
+    return clean_text
+
+clean_text = load_text_preprocessor()
+
+MODEL_KEYS = {
+    "Logistic Regression": "logistic_regression",
+    "KNN": "knn",
+    "Random Forest": "random_forest",
+    "Neural Network": "neural_network",
+}
+
+def make_predict_proba(vectorizer, clf):
+    def predict_proba(texts):
+        return clf.predict_proba(vectorizer.transform([clean_text(t) for t in texts]))
+    return predict_proba
+
 # Load files
 pkl_path = "models/saved_models.pkl"
 mtime = os.path.getmtime(pkl_path) if os.path.exists(pkl_path) else 0
@@ -247,7 +289,7 @@ with tab1:
             options=model_options
         )
         
-        predict_btn = st.button("Execute Inference", use_container_width=True)
+        predict_btn = st.button("Execute Inference", width="stretch")
         
         st.markdown("<div style='margin-top: 1rem;'></div>", unsafe_allow_html=True)
         
@@ -269,7 +311,11 @@ with tab1:
                             vectorizer = models_payload["vectorizer"]
                             
                             # Load chosen model
-                            if selected_model == "DistilBERT (Transformer)":
+                            if selected_model == "DistilBERT (Transformer)" and model_bert is None:
+                                st.warning("DistilBERT weights are not loaded on this deployment; "
+                                           "choose a baseline model for batch prediction.")
+                                df_batch = None
+                            elif selected_model == "DistilBERT (Transformer)":
                                 bert_preds = []
                                 bert_probs = []
                                 for txt in df_batch['text'].astype(str):
@@ -283,16 +329,8 @@ with tab1:
                                 df_batch['Prediction'] = bert_preds
                                 df_batch['Confidence'] = bert_probs
                             else:
-                                if selected_model == "Logistic Regression":
-                                    model = models_payload["logistic_regression"]
-                                elif selected_model == "KNN":
-                                    model = models_payload["knn"]
-                                elif selected_model == "Random Forest":
-                                    model = models_payload["random_forest"]
-                                else:
-                                    model = models_payload["neural_network"]
-                                    
-                                clean_texts = df_batch['text'].astype(str)
+                                model = models_payload[MODEL_KEYS[selected_model]]
+                                clean_texts = df_batch['text'].astype(str).map(clean_text)
                                 features = vectorizer.transform(clean_texts)
                                 preds = model.predict(features)
                                 probs = model.predict_proba(features)
@@ -300,20 +338,21 @@ with tab1:
                                 df_batch['Prediction'] = ["Fake" if p == 1 else "Real" for p in preds]
                                 df_batch['Confidence'] = [probs[i][preds[i]] for i in range(len(preds))]
                                 
-                            st.session_state.batch_result = df_batch
-                            st.success(f"Batch prediction finished: {len(df_batch)} rows processed.")
+                            if df_batch is not None:
+                                st.session_state.batch_result = df_batch
+                                st.success(f"Batch prediction finished: {len(df_batch)} rows processed.")
                 except Exception as e:
                     st.error(f"Batch inference failed: {str(e)}")
                     
             if st.session_state.batch_result is not None:
-                st.dataframe(st.session_state.batch_result[['text', 'Prediction', 'Confidence']], height=200, use_container_width=True)
+                st.dataframe(st.session_state.batch_result[['text', 'Prediction', 'Confidence']], height=200, width="stretch")
                 csv_bytes = st.session_state.batch_result.to_csv(index=False).encode('utf-8')
                 st.download_button(
                     label="Download Predicted CSV",
                     data=csv_bytes,
                     file_name="predictions_batch.csv",
                     mime="text/csv",
-                    use_container_width=True
+                    width="stretch"
                 )
         
     with col_inf_right:
@@ -345,16 +384,8 @@ with tab1:
                             pred_class = int(np.argmax(probs))
                             confidence = probs[pred_class]
                         else:
-                            if selected_model == "Logistic Regression":
-                                model = models_payload["logistic_regression"]
-                            elif selected_model == "KNN":
-                                model = models_payload["knn"]
-                            elif selected_model == "Random Forest":
-                                model = models_payload["random_forest"]
-                            else:
-                                model = models_payload["neural_network"]
-                                
-                            features = vectorizer.transform([input_text])
+                            model = models_payload[MODEL_KEYS[selected_model]]
+                            features = vectorizer.transform([clean_text(input_text)])
                             probs = model.predict_proba(features)[0]
                             pred_class = int(model.predict(features)[0])
                             confidence = probs[pred_class]
@@ -362,24 +393,16 @@ with tab1:
                         # 2. Get LIME HTML content
                         lime_html = None
                         if selected_model != "DistilBERT (Transformer)":
-                            if selected_model == "Logistic Regression":
-                                clf = models_payload["logistic_regression"]
-                            elif selected_model == "KNN":
-                                clf = models_payload["knn"]
-                            elif selected_model == "Random Forest":
-                                clf = models_payload["random_forest"]
-                            else:
-                                clf = models_payload["neural_network"]
-                            lime_pipeline = make_pipeline(vectorizer, clf)
+                            clf = models_payload[MODEL_KEYS[selected_model]]
                             explainer = LimeTextExplainer(class_names=["Real", "Fake"])
-                            exp = explainer.explain_instance(input_text, lime_pipeline.predict_proba, num_features=8)
+                            exp = explainer.explain_instance(input_text, make_predict_proba(vectorizer, clf), num_features=8)
                             lime_html = exp.as_html()
                             
                         # 3. Calculate model disagreement metrics
                         disagreement_rows = []
-                        for name in ["Logistic Regression", "KNN", "Random Forest", "Neural Network"]:
-                            clf_model = models_payload[name.lower().replace(" ", "_")]
-                            feats = vectorizer.transform([input_text])
+                        feats = vectorizer.transform([clean_text(input_text)])
+                        for name, key in MODEL_KEYS.items():
+                            clf_model = models_payload[key]
                             p_val = int(clf_model.predict(feats)[0])
                             p_prob = clf_model.predict_proba(feats)[0][p_val]
                             disagreement_rows.append({
@@ -459,12 +482,12 @@ with tab1:
                 data=report_text,
                 file_name="inference_report.txt",
                 mime="text/plain",
-                use_container_width=True
+                width="stretch"
             )
             
             # Model disagreement view
             st.subheader("Cross-Model Consensus Comparison", divider="blue")
-            st.dataframe(res["disagreement_df"], use_container_width=True)
+            st.dataframe(res["disagreement_df"], width="stretch")
             # Part 2: show DistilBERT offline note below the table only when weights are absent,
             # so the aggregate test-set accuracy is clearly separated from the per-input confidence column.
             if model_bert is None:
@@ -486,7 +509,11 @@ with tab1:
             # LIME explanations
             st.subheader("Local Interpretable Explanations (LIME)", divider="blue")
             if res["lime_html"] is not None:
-                html(res["lime_html"], height=350, scrolling=True)
+                if hasattr(st, "iframe"):
+                    st.iframe(res["lime_html"], height=350)
+                else:  # Streamlit < 1.52 fallback
+                    from streamlit.components.v1 import html as components_html
+                    components_html(res["lime_html"], height=350, scrolling=True)
             else:
                 st.info("💡 LIME explanations are supported for the baseline models. Switch model to see feature word attributions.")
         else:
@@ -504,7 +531,7 @@ with tab2:
         # Unify model name and append footnote asterisk directly inside the comparison table
         df_metrics['Model'] = df_metrics['Model'].replace("DistilBERT (Fine-Tuned)", "DistilBERT (Fine-Tuned)*")
         
-        st.dataframe(df_metrics.style.format(precision=4), use_container_width=True)
+        st.dataframe(df_metrics.style.format(precision=4), width="stretch")
         # Direct one-line caption under the comparison table
         st.markdown("<p style='font-size: 0.8rem; color: #94A3B8; margin-top: -0.75rem; margin-bottom: 1.5rem;'>*Trained on a 1,000-sample subset due to compute constraints; not directly comparable to full-corpus baselines.</p>", unsafe_allow_html=True)
     else:
@@ -534,7 +561,7 @@ with tab2:
         st.markdown("<h6 style='text-align: center; color: #93C5FD;'>ROC Curves</h6>", unsafe_allow_html=True)
         roc_path = 'results/graphs/roc_curve.png'
         if os.path.exists(roc_path):
-            st.image(roc_path, use_container_width=True)
+            st.image(roc_path, width="stretch")
         else:
             st.info("ROC Curve image missing.")
             
@@ -542,7 +569,7 @@ with tab2:
         st.markdown("<h6 style='text-align: center; color: #93C5FD;'>Model Accuracies</h6>", unsafe_allow_html=True)
         acc_path = 'results/graphs/accuracy_comparison.png'
         if os.path.exists(acc_path):
-            st.image(acc_path, use_container_width=True)
+            st.image(acc_path, width="stretch")
         else:
             st.info("Accuracy Comparison image missing.")
             
@@ -550,7 +577,7 @@ with tab2:
         st.markdown("<h6 style='text-align: center; color: #93C5FD;'>Confidence Calibration Curve</h6>", unsafe_allow_html=True)
         cal_path = 'results/graphs/calibration_curve.png'
         if os.path.exists(cal_path):
-            st.image(cal_path, use_container_width=True)
+            st.image(cal_path, width="stretch")
         else:
             st.info("Calibration Curve image missing.")
             
@@ -563,7 +590,7 @@ with tab2:
             st.markdown(f"<h6 style='text-align: center; font-size: 0.85rem; color: #94A3B8;'>{model_name.replace('_', ' ')}</h6>", unsafe_allow_html=True)
             cm_path = f'results/graphs/cm_{model_name.replace(" ", "_")}.png'
             if os.path.exists(cm_path):
-                st.image(cm_path, use_container_width=True)
+                st.image(cm_path, width="stretch")
             else:
                 st.info("CM missing.")
 
@@ -604,6 +631,6 @@ with tab3:
         st.subheader("Prediction Inference Logs", divider="blue")
         if os.path.exists(log_file):
             df_logs = pd.read_csv(log_file)
-            st.dataframe(df_logs.tail(10), height=200, use_container_width=True)
+            st.dataframe(df_logs.tail(10), height=200, width="stretch")
         else:
             st.info("No prediction logs recorded yet. Run inference in Tab 1 to see audit history.")

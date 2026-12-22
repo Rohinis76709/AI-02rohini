@@ -87,7 +87,7 @@ In our benchmarks, **Logistic Regression (TF-IDF)** achieves a slightly higher A
 ## 🚀 Step-by-Step Installation & Usage
 
 ### Prerequisites
-* Python 3.9 or later
+* Python 3.11 – 3.14 to run the dashboard (3.12 recommended); Python 3.11 – 3.12 to retrain (`gensim` has no prebuilt wheels for newer versions)
 * Git installed
 * (Windows automation path only) PowerShell 5.1 or later
 
@@ -110,6 +110,16 @@ The `setup_and_run.ps1` script fully automates every step: it detects or install
    ./miniconda/Scripts/streamlit.exe run app.py
    ```
 
+### Quick Start — Run the Dashboard Only
+The trained models (`models/saved_models.pkl`), metrics and plots are committed, so you can launch the dashboard without retraining:
+```bash
+python -m venv .venv
+# macOS / Linux: source .venv/bin/activate    Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+streamlit run app.py
+```
+`requirements.txt` contains only the dashboard's runtime dependencies. `scikit-learn` is pinned to `1.9.0` because the pickled models were serialized with that version (newer versions fail to load the Random Forest). NLTK `stopwords`/`wordnet` are downloaded automatically into `./nltk_data` on first run.
+
 ### Option B — Standard Setup (macOS / Linux / Windows)
 Use this path when running outside PowerShell or on a non-Windows system. Each step mirrors exactly what `setup_and_run.ps1` orchestrates internally.
 
@@ -128,9 +138,9 @@ Use this path when running outside PowerShell or on a non-Windows system. Each s
    python -m venv venv
    venv\Scripts\activate
    ```
-3. Install all dependencies:
+3. Install all dependencies (dashboard + training/report tooling):
    ```bash
-   pip install -r requirements.txt
+   pip install -r requirements-pipeline.txt
    ```
 4. Download and merge the Kaggle + LIAR datasets:
    ```bash
@@ -158,7 +168,8 @@ Use this path when running outside PowerShell or on a non-Windows system. Each s
 ## 🖥️ Streamlit Community Cloud Deployment
 Due to GitHub's **100MB file size limit**, the pre-trained DistilBERT weight file (`model.safetensors` ~268MB) is ignored by default in the Git repository (`.gitignore`). 
 
-* **Graceful Fallback**: If deployed to Streamlit Community Cloud without the DistilBERT directory, the web application will automatically adjust. It hides the "DistilBERT (Transformer)" option from the dropdown and runs standard baselines cleanly.
+* **Deploy settings**: Repository branch `main`, main file path `app.py`, Python version **3.12** (Advanced settings). Dependencies are installed from `requirements.txt`.
+* **Graceful Fallback**: If deployed without the DistilBERT weights, the app still lists "DistilBERT (Transformer)" in the dropdown but shows an "unavailable" notice instead of running it, and the four baselines run normally.
 * **Manual Setup**: If you want to enable DistilBERT on Community Cloud, you must configure **Git LFS** (Large File Storage) for the repository and track `models/distilbert_fake_news/model.safetensors`, or upload the weights to a Hugging Face model repository and pull them at runtime.
 
 ---
